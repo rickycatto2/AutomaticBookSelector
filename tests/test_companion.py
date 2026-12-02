@@ -49,7 +49,8 @@ class CompanionTests(unittest.TestCase):
         self.match()
         self.store.feedback({'book_id': 'one', 'rating': 5, 'dnf': True, 'notes': 'Private'})
         batch = self.gr.export(['one'])
-        tables = ('gr_matches', 'gr_match_context', 'gr_exports', 'gr_export_items', 'feedback', 'history')
+        tables = ('gr_matches', 'gr_match_context', 'gr_exports', 'gr_export_items',
+                  'gr_completion_reviews', 'gr_export_completions', 'feedback', 'history')
         def snapshot():
             with self.store.db() as db:
                 return {t: [dict(r) for r in db.execute('SELECT * FROM ' + t)] for t in tables}
@@ -117,14 +118,20 @@ class CompanionTests(unittest.TestCase):
         self.assertTrue(self.gr.review()['books'][0]['skipped'])
         self.assertFalse(self.gr.review()['books'][0]['ready'])
 
-    def test_history_read_titles_and_editions_are_excluded_but_to_read_is_not(self):
+    def test_history_read_titles_and_editions_block_export_but_to_read_does_not(self):
         self.abs.items.append(item('edition', 'One (Audio Edition)', 'Writer'))
         self.finish()
         self.finish('edition')
         self.assertEqual(len(self.gr.review()['books']), 2)  # err toward more completed editions
         with self.store.db() as db:
             db.execute("INSERT INTO history VALUES ('123','One','Writer','',0,'read','','','',1,'one','writer')")
-        self.assertEqual(self.gr.review()['books'], [])
+        # Read history still blocks ordinary exports; possible rereads now stay
+        # visible for explicit confirmation rather than disappearing entirely.
+        books = self.gr.review()['books']
+        self.assertEqual(len(books), 2)
+        self.assertTrue(all(b['reread_requires_confirmation'] and not b['ready'] for b in books))
+        with self.assertRaises(AppError):
+            self.gr.export(['one', 'edition'])
         with self.store.db() as db:
             db.execute("UPDATE history SET shelf='to-read',read_count=0")
         self.assertEqual(len(self.gr.review()['books']), 2)

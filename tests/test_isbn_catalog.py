@@ -595,14 +595,20 @@ class ExportAutomationTests(unittest.TestCase):
         self.gr.save(original | {'confirmed': True, 'ignored': False})
         self.assertTrue(self.gr.review()['books'][0]['ready'])
 
-    def test_same_title_different_authors_remain_and_history_only_excludes_identity(self):
+    def test_same_title_different_authors_remain_and_history_only_blocks_identity(self):
         self.abs.items.append(item('other', 'One', 'Other Writer'))
         self.abs.user['mediaProgress'].append({'libraryItemId': 'other', 'isFinished': True, 'finishedAt': '2026-10-01'})
         self.store.sync()
         self.assertEqual(len(self.gr.review()['books']), 2)
         with self.store.db() as db:
             db.execute("INSERT INTO history VALUES ('123','One','Writer','',0,'read','','','',1,'one','writer')")
-        self.assertEqual([b['id'] for b in self.gr.review()['books']], ['other'])
+        books = {b['id']: b for b in self.gr.review()['books']}
+        self.assertEqual(set(books), {'one', 'other'})
+        self.assertTrue(books['one']['reread_requires_confirmation'])
+        self.assertFalse(books['one']['ready'])
+        self.assertFalse(books['other']['reread'])  # title alone is never identity
+        with self.assertRaises(AppError):
+            self.gr.export(['one'])
 
     def test_candidate_isbn_duplicate_history_skips_and_missing_isbn_not_ready(self):
         with self.store.db() as db:

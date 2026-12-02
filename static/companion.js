@@ -54,7 +54,8 @@ function field(label, name, value, type = 'text') {
 }
 function grPayload(form, book) {
   const value = k => form.elements[k].value;
-  return {book_id: book.id, source_snapshot: book.source_snapshot, title: value('title'), author: value('author'), isbn: value('isbn'), url: value('url'),
+  return {book_id: book.id, source_snapshot: book.source_snapshot, completion_snapshot: book.completion_snapshot,
+    reread_confirmed: Boolean(form.elements.reread_confirmed?.checked), title: value('title'), author: value('author'), isbn: value('isbn'), url: value('url'),
     completed_date: value('completed_date'), public_rating: value('public_rating') ? Number(value('public_rating')) : null,
     confirmed: true, ignored: false};
 }
@@ -129,6 +130,12 @@ async function loadGoodreads(automatic = false) {
     for (const [value, text] of [['', 'Leave unrated'], ['1', '★'], ['2', '★★'], ['3', '★★★'], ['4', '★★★★'], ['5', '★★★★★']]) { const option = el('option', '', text); option.value = value; rating.append(option); } rating.value = book.public_rating ?? ''; ratingLabel.append(rating); form.append(ratingLabel, el('p', 'muted', 'These stars are only for Goodreads. Your private rating, notes and recommendations stay separate.'));
     const confirmed = el('input'); confirmed.type = 'hidden'; confirmed.name = 'confirmed'; confirmed.checked = Boolean(book.confirmed && !book.source_changed);
     form.append(confirmed, el('p', 'muted', 'Save confirms your chosen book details for export, not that Goodreads imported it.'));
+    if (book.reread) {
+      const rereadLabel = el('label', 'check'), reread = el('input'); reread.type = 'checkbox'; reread.name = 'reread_confirmed'; reread.checked = Boolean(book.reread_confirmed);
+      rereadLabel.append(reread, el('span', '', 'This is a reread'));
+      form.append(el('p', 'muted', book.reread_reason + ' Existing read date: ' + (book.goodreads_date || 'unavailable') + '. Review Date completed under More details, then Save.'), rereadLabel);
+      if (book.reread_requires_confirmation && !book.reread_confirmed) detail.open = true;
+    }
     const actions = el('div', 'question-buttons');
     const search = el('a', 'button-link secondary', 'Find Goodreads match'), printSearch = el('a', 'button-link secondary', 'Find print/ebook edition');
     // External Google search only; no crawling and no Goodreads request.

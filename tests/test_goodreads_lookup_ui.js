@@ -187,6 +187,27 @@ async function main() {
    card = $('#gr-books').children[0];
    await card.all().find(n => n.textContent === 'Find work ISBN (free catalogs)').listeners.click[0]();
    assert.equal(card.all().find(n => n.name === 'isbn').value, '9798217058785', 'catalog lookup retains even an unconfirmed user-saved reviewed ISBN');
-   console.log('Goodreads UI synthetic checks passed');
+    Object.assign(book, {reread: true, reread_requires_confirmation: true, reread_confirmed: false,
+      completion_snapshot: 'synthetic-episode', reread_reason: 'Possible reread: explicit confirmation required.', goodreads_date: ''});
+    await context.loadGoodreads(false);
+    card = $('#gr-books').children[0];
+    const rereadForm = card.all().find(n => n.className === 'gr-form');
+    assert.equal(rereadForm.elements.reread_confirmed.checked, false, 'rereads are never checked implicitly');
+    assert.ok(card.all().some(n => n.textContent === 'This is a reread'));
+    assert.ok(card.all().some(n => n.textContent.includes('Existing read date: unavailable')));
+    assert.equal(card.all().find(n => n.tag === 'details').open, true, 'show the actual completion date when confirmation is required');
+    rereadForm.elements.reread_confirmed.checked = true;
+    rereadForm.elements.completed_date.value = '2026-11-01';
+    for (const fn of rereadForm.listeners.submit) fn({preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+    const rereadPayload = calls.filter(c => c[0] === '/api/goodreads/save').at(-1)[1];
+    assert.equal(rereadPayload.reread_confirmed, true);
+    assert.equal(rereadPayload.completion_snapshot, 'synthetic-episode');
+    assert.equal(rereadPayload.completed_date, '2026-11-01');
+    book.reread_confirmed = true; await context.loadGoodreads(false);
+    assert.equal($('#gr-books').all().find(n => n.name === 'reread_confirmed').checked, true, 'durable server decision is restored');
+    book.reread_confirmed = false; book.completion_snapshot = 'next-episode'; await context.loadGoodreads(false);
+    assert.equal($('#gr-books').all().find(n => n.name === 'reread_confirmed').checked, false, 'new episode resets confirmation');
+    console.log('Goodreads UI synthetic checks passed');
 }
 main().catch(error => {console.error(error); process.exitCode = 1;});

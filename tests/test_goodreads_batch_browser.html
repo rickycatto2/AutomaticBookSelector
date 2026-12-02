@@ -216,7 +216,22 @@
       clear.click(); await tick();
       assert(importWrites.length === 3 && w.$('#gr-import-summary').textContent.includes('0 failed books'), 'success-only clear still requires confirmation');
       finish.elements.output.value = ''; finish.elements.output.dispatchEvent(new w.Event('input'));
-      assert(!w.$('#gr-import-summary').textContent, 'editing invalidates pending confirmation');
+       assert(!w.$('#gr-import-summary').textContent, 'editing invalidates pending confirmation');
+       Object.assign(books[0], {reread: true, reread_requires_confirmation: true, reread_confirmed: false,
+         completion_snapshot: 'synthetic-completion', reread_reason: 'Possible reread: confirm the actual completion.', goodreads_date: '', ready: false, skipped: false});
+       await w.loadGoodreads(false);
+       const rereadCard = w.$('#gr-books article'), rereadForm = rereadCard.querySelector('form');
+       assert(rereadCard.textContent.includes('This is a reread') && rereadCard.textContent.includes('Existing read date: unavailable'), 'visible explicit reread path');
+       assert(rereadCard.querySelector('details').open && !rereadForm.elements.reread_confirmed.checked, 'date visible, no implicit confirmation');
+       rereadForm.elements.reread_confirmed.checked = true;
+       rereadForm.elements.completed_date.value = '2026-11-01'; rereadForm.elements.isbn.value = '9780306406157';
+       rereadForm.requestSubmit(); await tick();
+       assert(savedPayload.reread_confirmed && savedPayload.completion_snapshot === 'synthetic-completion' && savedPayload.completed_date === '2026-11-01', 'Save binds explicit confirmation and actual date to episode');
+       await w.loadGoodreads(false);
+       assert(w.$('#gr-books form').elements.reread_confirmed.checked, 'reread confirmation survives reload from durable API');
+       books[0].reread_confirmed = false; books[0].completion_snapshot = 'next-synthetic-completion'; books[0].ready = false;
+       await w.loadGoodreads(false);
+       assert(!w.$('#gr-books form').elements.reread_confirmed.checked, 'new completion resets checkbox');
       document.querySelector('#result').textContent = 'PASS: bounded/paced matching, pause/resume, retries, visible covers/Google/identifier/public-stars/Save, collapsed details, manual identifier wins, save-selection, individual history return states, hidden/recoverable skipped titles and restored export readiness, collapsed accessible history retaining controls/drafts/selection, and explicit two-step batch clearing with exact import/failure/skip counts, empty/success-only reports and unknown-output blocking.';
   document.title = 'PASS matching browser tests';
 })().catch(error => {document.querySelector('#result').textContent = error.stack; document.title = 'FAIL matching browser tests';});

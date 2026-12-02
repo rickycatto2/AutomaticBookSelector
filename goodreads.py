@@ -121,6 +121,24 @@ def work_identity(book):
     return work_title(book['title']), authors(book['author'])
 
 
+def history_date(value):
+    """Only complete calendar dates, never import timestamps or read counts."""
+    value = str(value or '').replace('/', '-')
+    return value if genuine_date(value) else ''
+
+
+def completion_context(book):
+    # Separate from bibliographic fingerprints: catalog attempts remain compatible.
+    values = {k: book.get(k) for k in ('finished', 'finished_at', 'ramp_finished')}
+    values['source'] = source_snapshot(book)
+    snapshot = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+    dates = [completed_date(book[k]) for k in ('finished_at', 'ramp_finished') if book.get(k)]
+    # Conflicting invalid/future source data cannot be laundered through an older
+    # valid telemetry date. The user can still enter the actual date explicitly.
+    date = max(dates, default='') if all(genuine_date(d) for d in dates) else ''
+    return snapshot, date
+
+
 def genuine_date(value):
     try:
         date = dt.date.fromisoformat(value)
@@ -279,6 +297,13 @@ class Goodreads:
                 job_id TEXT NOT NULL,book_id TEXT NOT NULL,source_snapshot TEXT NOT NULL,
                 state TEXT NOT NULL DEFAULT 'queued',result TEXT NOT NULL DEFAULT '{}',
                 PRIMARY KEY(job_id,book_id));''')
+            db.execute('''CREATE TABLE IF NOT EXISTS gr_completion_reviews (
+                book_id TEXT PRIMARY KEY,completion_snapshot TEXT NOT NULL,
+                reread_confirmed INTEGER NOT NULL DEFAULT 0)''')
+            db.execute('''CREATE TABLE IF NOT EXISTS gr_export_completions (
+                batch_id TEXT NOT NULL,book_id TEXT NOT NULL,completed_date TEXT NOT NULL,
+                abs_completed_date TEXT NOT NULL,completion_snapshot TEXT NOT NULL,
+                PRIMARY KEY(batch_id,book_id))''')
 
     def migrate_legacy_catalog_attempts(self):
         """Add transport evidence only for the old request-exception marker.
@@ -310,15 +335,16 @@ class Goodreads:
         self.migrate_legacy_catalog_attempts()
         with self.store.db() as db:
             history = [dict(r) for r in db.execute('SELECT * FROM history')]
-            read_titles = {work_identity(h) for h in history if h['shelf'] == 'read' or h['date_read'] or h['read_count']}
-            read_isbns = {canonical_identifier(h['isbn']) for h in history if h['shelf'] == 'read' or h['date_read'] or h['read_count']} - {''}
+            reads = [h for h in history if h['shelf'] == 'read' or h['date_read'] or h['read_count']]
             seeds = {work_identity(h): h for h in history}
             matches = {r['book_id']: dict(r) for r in db.execute('SELECT * FROM gr_matches')}
-            exported = [dict(r) for r in db.execute("""SELECT i.* FROM gr_export_items i
-                JOIN gr_exports e ON e.id=i.batch_id WHERE i.state='imported'
-                AND NOT EXISTS (SELECT 1 FROM gr_export_items newer JOIN gr_exports ne ON ne.id=newer.batch_id
-                    WHERE newer.book_id=i.book_id AND ne.rowid>e.rowid)""")]
-            exported_ids = {r['book_id'] for r in exported}
+            exported = [dict(r) for r in db.execute('''SELECT i.*,
+                COALESCE(c.completed_date,'') AS completed_date,
+                COALESCE(c.abs_completed_date,'') AS abs_completed_date,
+                COALESCE(c.completion_snapshot,'') AS completion_snapshot
+                FROM gr_export_items i LEFT JOIN gr_export_completions c
+                ON c.batch_id=i.batch_id AND c.book_id=i.book_id WHERE i.state='imported' ''')]
+            completion_reviews = {r['book_id']: dict(r) for r in db.execute('SELECT * FROM gr_completion_reviews')}
             latest_items = {r['book_id']: dict(r) for r in db.execute('''SELECT i.* FROM gr_export_items i
                 JOIN gr_exports e ON e.id=i.batch_id ORDER BY e.rowid,i.rowid''')}
             contexts = {r['book_id']: dict(r) for r in db.execute('SELECT * FROM gr_match_context')}
@@ -338,15 +364,39 @@ class Goodreads:
             key = work_identity(b)
             match = matches.get(b['id'], {})
             identifiers = {canonical_identifier(b['isbn']), valid_asin(b['asin'])} - {''}
-            if not valid_isbn(match.get('isbn')) and valid_asin(match.get('isbn')):
-                identifiers.add(valid_asin(match['isbn']))
-            if b['id'] in exported_ids or (b['id'] not in latest_items and (key in read_titles or identifiers & read_isbns)):
+            if canonical_identifier(match.get('isbn')):
+                identifiers.add(canonical_identifier(match['isbn']))
+            keys = {key, work_identity(match)} if match else {key}
+            episode, abs_date = completion_context(b)
+            prior = [r for r in exported if r['book_id'] == b['id']]
+            # All imported episodes matter, not only the newest batch's state.
+            if any(r['completion_snapshot'] == episode or
+                   (genuine_date(r['abs_completed_date'] or r['completed_date']) and abs_date
+                    and abs_date <= (r['abs_completed_date'] or r['completed_date']))
+                   for r in prior):
                 excluded += 1
                 continue
+            related = [h for h in reads if work_identity(h) in keys or canonical_identifier(h['isbn']) in identifiers]
+            related_exports = [r for r in exported if r['book_id'] == b['id'] or work_identity(r) in keys
+                               or canonical_identifier(r['isbn']) in identifiers]
+            baseline = max((history_date(h['date_read']) for h in related), default='')
+            export_baseline = max((r['completed_date'] for r in related_exports if genuine_date(r['completed_date'])), default='')
+            baseline = max(baseline, export_baseline)
+            conflict = any(work_identity(h) != key for h in history + related_exports
+                           if canonical_identifier(h['isbn']) in identifiers)
+            uncertain = (conflict or not all(key) or any(not r['completion_snapshot'] for r in related_exports)
+                         or bool(match and contexts.get(b['id'], {}).get('source_snapshot') != source_snapshot(b)))
+            reread = bool(related or related_exports)
+            later = bool(reread and baseline and abs_date and abs_date > baseline and not uncertain)
+            decision = completion_reviews.get(b['id'], {})
+            episode_saved = decision.get('completion_snapshot') == episode
+            reread_confirmed = bool(episode_saved and decision.get('reread_confirmed'))
             seed = seeds.get(key, {})
             saved = {'book_id': b['id'], 'title': seed.get('title', b['title']), 'author': seed.get('author', b['author']),
                      'isbn': valid_asin(b['asin']) or seed.get('isbn', '') or b['isbn'], 'url': 'https://www.goodreads.com/book/show/' + seed['id'] if seed else '',
-                     'confirmed': 0, 'public_rating': None, 'completed_date': completed_date(b['ramp_finished'] or b['finished_at'])} | match
+                      'confirmed': 0, 'public_rating': None, 'completed_date': abs_date} | match
+            if reread and not episode_saved and later:
+                saved['completed_date'] = abs_date
             saved.update(id=b['id'], original_title=b['title'], original_author=b['author'], audio_isbn=b['isbn'], audio_asin=b['asin'], failure=failures.get(b['id'], ''))
             latest = latest_items.get(b['id'], {})
             saved['import_state'] = {'exported': 'exported-unconfirmed', 'failed': 'import-failed',
@@ -366,6 +416,20 @@ class Goodreads:
             if saved['source_changed']:
                 saved['reason'] = 'Source metadata changed or prior confirmation has no source snapshot. Re-review required; saved details retained.'
             saved['ready'] = bool(not saved['skipped'] and not saved['source_changed'] and saved['confirmed'] and valid_identifier(saved['isbn']) and genuine_date(saved['completed_date']) and safe_export_text(saved['title']) and safe_export_text(saved['author']))
+            saved.update(completion_snapshot=episode, abs_completed_date=abs_date, reread=reread,
+                         goodreads_date=baseline, reread_confirmed=reread_confirmed,
+                         prior_completion_date=max((r['abs_completed_date'] or r['completed_date'] for r in prior
+                                                    if genuine_date(r['abs_completed_date'] or r['completed_date'])), default=''),
+                         reread_requires_confirmation=bool(reread and not later),
+                         reread_reason=('New reread candidate: ABS completion is later than the existing read date.' if later else
+                             'Possible reread: dates or identity do not prove a new read. Confirm This is a reread and enter the actual completion date.') if reread else '')
+            if reread:
+                saved['ready'] = bool(saved['ready'] and episode_saved and
+                                      (reread_confirmed or (later and saved['completed_date'] == abs_date)))
+                if not abs_date and saved['prior_completion_date'] and saved['completed_date'] <= saved['prior_completion_date']:
+                    saved['ready'] = False
+            elif decision and not episode_saved:
+                saved['ready'] = False
             saved['automatic'] = bool(context.get('automatic'))
             saved['saved_decision'] = bool(match)
             persisted = attempts.get((b['id'], saved['source_snapshot']))
@@ -524,7 +588,7 @@ class Goodreads:
         return {'skipped': p['ignored']}
 
     def save(self, p):
-        if any(k in p and type(p[k]) is not bool for k in ('confirmed', 'ignored')):
+        if any(k in p and type(p[k]) is not bool for k in ('confirmed', 'ignored', 'reread_confirmed')):
             raise AppError('Match confirmation and skip flags must be boolean values.')
         if any(not isinstance(p.get(k, ''), str) for k in ('title', 'author', 'isbn', 'url', 'completed_date')):
             raise AppError('Book details must be text values.')
@@ -552,6 +616,19 @@ class Goodreads:
                 raise AppError('Book not found in your synced catalogue.')
             if p.get('source_snapshot') and p['source_snapshot'] != source_snapshot(dict(source)):
                 raise AppError('Source changed while this form was open. Reload and re-review before saving.')
+            book = next((b for b in self.review()['books'] if b['id'] == p.get('book_id')), None)
+            if book:
+                if p.get('completion_snapshot') and p['completion_snapshot'] != book['completion_snapshot']:
+                    raise AppError('Completion changed while this form was open. Reload and re-review.')
+                if book['reread']:
+                    if p.get('completion_snapshot') != book['completion_snapshot']:
+                        raise AppError('Reload the reread candidate before confirming this completion.')
+                    if not p.get('ignored') and (book['reread_requires_confirmation'] or date != book['abs_completed_date']) and not p.get('reread_confirmed'):
+                        raise AppError('Explicitly confirm This is a reread and enter the actual completion date.')
+                    if not book['abs_completed_date'] and book['prior_completion_date'] and date <= book['prior_completion_date']:
+                        raise AppError('A prior imported completion exists. Enter a genuinely newer completion date for this reread.')
+                db.execute('INSERT OR REPLACE INTO gr_completion_reviews VALUES (?,?,?)',
+                           (book['id'], book['completion_snapshot'], int(bool(p.get('reread_confirmed')))))
             db.execute('''INSERT INTO gr_matches VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(book_id) DO UPDATE SET
                 title=excluded.title,author=excluded.author,isbn=excluded.isbn,url=excluded.url,gr_id=excluded.gr_id,
                 confirmed=excluded.confirmed,public_rating=excluded.public_rating,completed_date=excluded.completed_date,
@@ -695,11 +772,15 @@ class Goodreads:
             for i in ids:
                 b = eligible[i]
                 writer.writerow([b['title'], b['author'], b['isbn'], b['public_rating'] if b['public_rating'] is not None else '', b['completed_date'], 'read'])
-                entries.append((batch, i, identity(b['original_title'], b['original_author'])[0], b['title'], b['author'], b['isbn']))
+                entries.append((batch, i, identity(b['original_title'], b['original_author'])[0], b['title'], b['author'], b['isbn'],
+                                b['completed_date'], b['abs_completed_date'], b['completion_snapshot']))
             data = output.getvalue()
             with self.store.db() as db:
                 db.execute('INSERT INTO gr_exports VALUES (?,?,?)', (batch, now(), data))
-                db.executemany('INSERT INTO gr_export_items(batch_id,book_id,title_key,title,author,isbn) VALUES (?,?,?,?,?,?)', entries)
+                db.executemany('''INSERT INTO gr_export_items(batch_id,book_id,title_key,title,author,isbn)
+                    VALUES (?,?,?,?,?,?)''', [e[:6] for e in entries])
+                db.executemany('INSERT INTO gr_export_completions VALUES (?,?,?,?,?)',
+                               [(e[0], e[1], *e[6:]) for e in entries])
         return {'id': batch, 'filename': 'goodreads-' + dt.datetime.now(ZONE).date().isoformat() + '-' + batch[:8] + '.csv', 'csv': data, 'count': len(ids)}
 
     def batch(self, batch_id):

@@ -88,7 +88,13 @@ class IdentifierTests(unittest.TestCase):
     def test_asin_duplicate_history_and_export(self):
         with self.store.db() as db:
             db.execute("INSERT INTO history VALUES ('123','Different','Other','B0CHYSM5M4',0,'read','','','',1,'different','other')")
-        self.assertEqual(self.gr.review()['books'], [])
+        # Shared identifier still blocks ordinary export; it cannot prove a
+        # reread of an unrelated work even if a completion date is available.
+        book = self.gr.review()['books'][0]
+        self.assertTrue(book['reread_requires_confirmation'])
+        self.assertFalse(book['ready'])
+        with self.assertRaises(AppError):
+            self.gr.export(['one'])
         with self.store.db() as db:
             db.execute('DELETE FROM history')
         self.save()
