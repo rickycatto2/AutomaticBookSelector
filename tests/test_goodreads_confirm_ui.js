@@ -19,10 +19,11 @@ const document = {activeElement: null};
 const nodes = new Map(), calls = [], messages = [];
 const $ = key => {if (!nodes.has(key)) nodes.set(key, new Element('div')); return nodes.get(key);};
 for (const name of ['output', 'confirm_remaining']) {const input = new Element('input'); input.name = name; $('#gr-reconcile-form').append(input);}
-const base = {title: 'Synthetic', author: 'Writer', original_author: 'Writer', isbn: '9780306406157', completed_date: '2026-10-01', ready: true};
+const base = {title: 'Synthetic', author: 'Writer', original_author: 'Writer', isbn: '9780306406157', completed_date: '2026-10-01', completion_snapshot: 'a'.repeat(64), ready: true};
 const books = ['first', 'second', 'new', 'failed', 'review', 'old-episode', 'skipped'].map(id => ({...base, id,
   import_state: {new: 'never-attempted', failed: 'import-failed', review: 'returned-to-review'}[id] || 'exported-unconfirmed',
   confirm_import_batch_id: ['first', 'second', 'skipped'].includes(id) ? 'exact-batch' : '', skipped: id === 'skipped'}));
+books[1].confirm_import_legacy_date = '2026-10-01';
 let fail = false, release;
 const context = vm.createContext({$, el: (...args) => new Element(...args), document, console,
   message: text => {messages.push(text); $('#message').hidden = false; $('#message').textContent = text;},
@@ -45,6 +46,11 @@ const button = card => card.all().find(n => n.textContent === 'Confirm imported'
   assert.ok(button(first) && button(second));
   for (const card of cards.slice(2)) assert.equal(button(card), undefined);
   assert.match(first.all().find(n => n.textContent.includes('your assertion')).textContent, /cannot verify/);
+  const basis = second.all().find(n => n.textContent.includes('Older export lacks episode provenance'));
+  assert.match(basis.textContent, /stored CSV Date Read matches current ABS completion date 2026-10-01/);
+  assert.equal(basis.className, 'gr-state');
+  assert.ok(!first.all().some(n => n.textContent.includes('Older export')));
+  for (const card of cards.slice(2)) assert.ok(!card.all().some(n => n.textContent.includes('Older export')));
   const draft = second.elements.title; draft.value = 'Other unsaved draft';
   const details = second.all().find(n => n.tag === 'details'); details.open = true;
   vm.runInContext("grSelected.add('second'); grDirty = true", context);
@@ -58,6 +64,9 @@ const button = card => card.all().find(n => n.textContent === 'Confirm imported'
   release(); await pending;
   assert.deepEqual(calls.at(-1).payload.batch_id, 'exact-batch');
   assert.equal(calls.at(-1).payload.book_id, 'first');
+  assert.equal(calls.at(-1).payload.card_confirmation, true);
+  assert.equal(calls.at(-1).payload.completion_snapshot, base.completion_snapshot);
+  assert.equal(calls.at(-1).payload.confirm_import_legacy_date, '');
   assert.equal(calls.filter(c => c.path === '/api/goodreads').length, 1);
    assert.deepEqual($('#gr-books').children, cards.slice(1), 'remove only the confirmed card, preserving neighboring DOM identity/order');
    assert.equal($('#gr-books').contains(first), false);
@@ -72,6 +81,11 @@ const button = card => card.all().find(n => n.textContent === 'Confirm imported'
   assert.ok(!titles.all().some(n => n.textContent === 'Confirm imported'));
   fail = true; document.activeElement = draft;
   await button(second).listeners.click[0]();
+   assert.equal(calls.at(-1).payload.batch_id, 'exact-batch');
+    assert.equal(calls.at(-1).payload.book_id, 'second');
+   assert.equal(calls.at(-1).payload.card_confirmation, true);
+   assert.equal(calls.at(-1).payload.completion_snapshot, base.completion_snapshot);
+   assert.equal(calls.at(-1).payload.confirm_import_legacy_date, '2026-10-01');
   assert.equal(document.activeElement, draft); assert.equal(draft.value, 'Other unsaved draft');
    assert.equal(button(second).hidden, undefined); assert.match(messages.at(-1), /Stale batch/);
    assert.equal(button(second).disabled, false, 'failed request remains retryable');

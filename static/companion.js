@@ -115,10 +115,13 @@ async function loadGoodreads(automatic = false) {
       const imported = el('button', 'secondary', 'Confirm imported'); imported.type = 'button';
       imported.setAttribute('aria-label', 'Confirm imported: ' + book.title);
       const note = el('p', 'muted', 'After checking this book in Goodreads, confirm that it imported. This is your assertion; the app cannot verify it. Unsaved edits are not saved.');
+      if (book.confirm_import_legacy_date) card.append(el('p', 'gr-state', `Older export lacks episode provenance; stored CSV Date Read matches current ABS completion date ${book.confirm_import_legacy_date}. Check this exact completion in Goodreads.`));
       card.append(imported, note);
       const batchId = book.confirm_import_batch_id;
       imported.addEventListener('click', () => action(imported, async () => {
-        await api('/api/goodreads/confirm-imported', {batch_id: batchId, book_id: book.id});
+        await api('/api/goodreads/confirm-imported', {batch_id: batchId, book_id: book.id,
+          card_confirmation: true, completion_snapshot: book.completion_snapshot,
+          confirm_import_legacy_date: book.confirm_import_legacy_date || ''});
         // Never rebuild the page: retain DOM identity, drafts, scroll and unrelated focus.
         if (ticket !== grTicket) return;
         grBooks = grBooks.filter(b => b.id !== book.id); grSelected.delete(book.id); grExcluded++;

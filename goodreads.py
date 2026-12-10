@@ -22,6 +22,30 @@ HEADERS = ['Title', 'Author', 'ISBN', 'My Rating', 'Date Read', 'Shelves']
 LEGACY_CATALOG_BLOCK = 'Public catalog unavailable or response invalid; review manually.'
 
 
+def legacy_csv_dates(data, items):
+    """Fail closed: original CSV order and exact item identity, never saved matches."""
+    try:
+        rows = list(csv.reader(io.StringIO(data, newline=''), strict=True))
+    except (csv.Error, TypeError, ValueError):
+        return {}
+    if not rows or rows[0] != HEADERS or len(rows) != len(items) + 1:
+        return {}
+    identities, dates = set(), {}
+    for row, item in zip(rows[1:], items):
+        if len(row) != len(HEADERS):
+            return {}
+        title, author, identifier, rating, date, shelf = row
+        key = (title, author, identifier)
+        if (key != (item['title'], item['author'], item['isbn']) or key in identities
+                or item['book_id'] in dates or not safe_export_text(title)
+                or not safe_export_text(author) or not valid_identifier(identifier)
+                or not genuine_date(date) or shelf != 'read' or rating not in ('', '1', '2', '3', '4', '5')):
+            return {}
+        identities.add(key)
+        dates[item['book_id']] = date
+    return dates
+
+
 def import_report(text, items):
     """Deliberately narrow grammar: exact ISBN/ASIN or whole 'title by author' row.
 
@@ -349,6 +373,13 @@ class Goodreads:
                 COALESCE(c.completion_snapshot,'') AS completion_snapshot FROM gr_export_items i
                 JOIN gr_exports e ON e.id=i.batch_id LEFT JOIN gr_export_completions c
                 ON c.batch_id=i.batch_id AND c.book_id=i.book_id ORDER BY e.rowid,i.rowid''')}
+            legacy_dates = {}
+            for batch_id in {i['batch_id'] for i in latest_items.values()
+                             if i['state'] == 'exported' and not i['completion_snapshot']}:
+                batch = db.execute('SELECT csv FROM gr_exports WHERE id=?', (batch_id,)).fetchone()
+                items = db.execute('SELECT * FROM gr_export_items WHERE batch_id=? ORDER BY rowid',
+                                   (batch_id,)).fetchall()
+                legacy_dates[batch_id] = legacy_csv_dates(batch['csv'], items) if batch else {}
             contexts = {r['book_id']: dict(r) for r in db.execute('SELECT * FROM gr_match_context')}
             attempts = {(r['book_id'], r['source_snapshot']): json.loads(r['result'])
                         for r in db.execute('SELECT * FROM gr_catalog_attempts')}
@@ -407,9 +438,13 @@ class Goodreads:
                 saved['failure'] = ''
             saved['skipped'] = bool(match.get('ignored'))
             # A card must never confirm an older completion under a newer reread.
-            # Legacy exports without episode provenance remain available in history.
+            # Legacy proof comes only from the unchanged original batch CSV.
+            legacy_date = (legacy_dates.get(latest.get('batch_id'), {}).get(b['id'], '')
+                           if not latest.get('completion_snapshot') else '')
+            legacy_match = bool(genuine_date(abs_date) and legacy_date == abs_date)
             saved['confirm_import_batch_id'] = (latest['batch_id'] if latest.get('state') == 'exported'
-                and latest.get('completion_snapshot') == episode and not saved['skipped'] else '')
+                and (latest.get('completion_snapshot') == episode or legacy_match) and not saved['skipped'] else '')
+            saved['confirm_import_legacy_date'] = (legacy_date if legacy_match and saved['confirm_import_batch_id'] else '')
             context = contexts.get(b['id'], {})
             if context.get('automatic') and valid_asin(b['asin']):
                 # Only automatic catalog choices yield to the owned edition.
@@ -818,6 +853,31 @@ class Goodreads:
 
     def confirm_imported(self, p):
         """Explicit per-title confirmation on the latest batch, without parsing prose."""
+        proof_fields = ('completion_snapshot', 'confirm_import_legacy_date')
+        refresh = 'This card changed or is no longer eligible. Refresh Goodreads review and check the exact completion again; use Export history for manual review.'
+        if 'card_confirmation' in p:
+            if type(p['card_confirmation']) is not bool or p['card_confirmation'] is not True:
+                raise AppError('Card confirmation must be the boolean true. Refresh Goodreads review.')
+            if (not isinstance(p.get('completion_snapshot'), str)
+                    or not re.fullmatch(r'[0-9a-f]{64}', p['completion_snapshot'])
+                    or not isinstance(p.get('confirm_import_legacy_date'), str)
+                    or (p['confirm_import_legacy_date'] != '' and not genuine_date(p['confirm_import_legacy_date']))):
+                raise AppError('Invalid card confirmation proof. Refresh Goodreads review.')
+        elif any(k in p for k in proof_fields):
+            raise AppError('Card proof requires card_confirmation: true. Refresh Goodreads review.')
+        # Reuse the exact card eligibility rules (including legacy CSV proof and
+        # imported-episode suppression), holding the same lock through the write.
+        with self.store.lock:
+            if p.get('card_confirmation') is True:
+                current = next((b for b in self.review()['books'] if b['id'] == p.get('book_id')), None)
+                if (not current or not current['confirm_import_batch_id']
+                        or current['confirm_import_batch_id'] != p.get('batch_id')
+                        or any(current[k] != p[k] for k in proof_fields)):
+                    raise AppError(refresh)
+            return self._confirm_latest_imported(p)
+
+    def _confirm_latest_imported(self, p):
+        """Shared exact latest-batch/state gate; history intentionally needs no card proof."""
         with self.store.lock, self.store.db() as db:
             latest = db.execute('''SELECT i.* FROM gr_export_items i JOIN gr_exports e ON e.id=i.batch_id
                 WHERE i.book_id=? ORDER BY e.rowid DESC LIMIT 1''', (p.get('book_id'),)).fetchone()
