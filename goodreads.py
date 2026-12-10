@@ -345,8 +345,10 @@ class Goodreads:
                 FROM gr_export_items i LEFT JOIN gr_export_completions c
                 ON c.batch_id=i.batch_id AND c.book_id=i.book_id WHERE i.state='imported' ''')]
             completion_reviews = {r['book_id']: dict(r) for r in db.execute('SELECT * FROM gr_completion_reviews')}
-            latest_items = {r['book_id']: dict(r) for r in db.execute('''SELECT i.* FROM gr_export_items i
-                JOIN gr_exports e ON e.id=i.batch_id ORDER BY e.rowid,i.rowid''')}
+            latest_items = {r['book_id']: dict(r) for r in db.execute('''SELECT i.*,
+                COALESCE(c.completion_snapshot,'') AS completion_snapshot FROM gr_export_items i
+                JOIN gr_exports e ON e.id=i.batch_id LEFT JOIN gr_export_completions c
+                ON c.batch_id=i.batch_id AND c.book_id=i.book_id ORDER BY e.rowid,i.rowid''')}
             contexts = {r['book_id']: dict(r) for r in db.execute('SELECT * FROM gr_match_context')}
             attempts = {(r['book_id'], r['source_snapshot']): json.loads(r['result'])
                         for r in db.execute('SELECT * FROM gr_catalog_attempts')}
@@ -404,6 +406,10 @@ class Goodreads:
             if latest.get('state') != 'failed':
                 saved['failure'] = ''
             saved['skipped'] = bool(match.get('ignored'))
+            # A card must never confirm an older completion under a newer reread.
+            # Legacy exports without episode provenance remain available in history.
+            saved['confirm_import_batch_id'] = (latest['batch_id'] if latest.get('state') == 'exported'
+                and latest.get('completion_snapshot') == episode and not saved['skipped'] else '')
             context = contexts.get(b['id'], {})
             if context.get('automatic') and valid_asin(b['asin']):
                 # Only automatic catalog choices yield to the owned edition.

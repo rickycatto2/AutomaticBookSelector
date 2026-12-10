@@ -51,12 +51,28 @@ class ManualWorkflowTests(unittest.TestCase):
         self.save()
         old = self.gr.export(['one'])
         self.assertEqual(self.gr.review()['books'][0]['import_state'], 'exported-unconfirmed')
+        self.assertEqual(self.gr.review()['books'][0]['confirm_import_batch_id'], old['id'])
         newer = self.gr.export(['one'])
+        self.assertEqual(self.gr.review()['books'][0]['confirm_import_batch_id'], newer['id'])
         with self.assertRaises(AppError):
             self.gr.confirm_imported({'batch_id': old['id'], 'book_id': 'one'})
         self.gr.confirm_imported({'batch_id': newer['id'], 'book_id': 'one'})
         self.assertEqual(self.gr.review()['books'], [])
         self.assertEqual(self.gr.batch(old['id'])['csv'], old['csv'])
+
+    def test_card_confirmation_target_requires_current_episode_and_export_state(self):
+        self.save()
+        self.assertEqual(self.gr.review()['books'][0]['confirm_import_batch_id'], '')
+        batch = self.gr.export(['one'])
+        self.gr.set_skipped({'book_id': 'one', 'ignored': True})
+        self.assertEqual(self.gr.review()['books'][0]['confirm_import_batch_id'], '')
+        self.gr.set_skipped({'book_id': 'one', 'ignored': False})
+        self.assertEqual(self.gr.review()['books'][0]['confirm_import_batch_id'], batch['id'])
+        with self.store.db() as db:
+            db.execute("UPDATE gr_export_completions SET completion_snapshot='older-episode'")
+        self.assertEqual(self.gr.review()['books'][0]['confirm_import_batch_id'], '')
+        self.gr.return_to_review({'batch_id': batch['id'], 'book_id': 'one'})
+        self.assertEqual(self.gr.review()['books'][0]['confirm_import_batch_id'], '')
 
     def test_failed_isbn_and_asin_return_with_reason(self):
         for code in ('9780306406157', 'B0CHYSM5M4'):

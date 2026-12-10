@@ -1,5 +1,10 @@
 /* Goodreads public exports and measured BookRamp statistics. No paid AI calls. */
 let grSelected = new Set(), grBooks = [], grTicket = 0, statsTicket = 0, latestStats;
+let grExcluded = 0, grHistoryUpdates = new Map();
+function grSummary() {
+  const queue = grBooks.filter(b => !b.skipped), skipped = grBooks.filter(b => b.skipped);
+  $('#gr-summary').textContent = `${queue.length} completed books in queue · ${queue.filter(b => b.ready).length} saved and ready · ${skipped.length} skipped (hidden, recoverable below). ${grExcluded} confirmed/read-history entries excluded. Exporting does not clear the queue: check Goodreads, then Confirm imported on the book's card or in Export history. Skip books you never want on Goodreads.`;
+}
 let grMatchJob = null, grBatchRunning = false, grBatchCancelled = false, grBatchWake = null, grDirty = false, grAutoBusy = false;
 function grMatchProgress(note = '') {
   if (!grMatchJob) {$('#gr-match-progress').textContent = note; return;}
@@ -83,6 +88,7 @@ function grSearchTitle(value) {
 async function loadGoodreads(automatic = false) {
   const ticket = ++grTicket, result = await api('/api/goodreads'); if (ticket !== grTicket) return;
   grBooks = result.books; resetImportPreview(); grSelected = new Set([...grSelected].filter(id => grBooks.some(b => b.id === id && b.ready)));
+  grExcluded = result.excluded; grHistoryUpdates = new Map();
   grMatchJob = result.match_job || null; grDirty = false; grMatchProgress();
   const queue = grBooks.filter(b => !b.skipped), skipped = grBooks.filter(b => b.skipped);
   $('#gr-skipped-list').replaceChildren(); $('#gr-skipped-summary').textContent = `Skipped (${skipped.length})`;
@@ -95,7 +101,7 @@ async function loadGoodreads(automatic = false) {
     }));
     row.append(el('span', '', `${book.title} — ${book.author}`), restore); $('#gr-skipped-list').append(row);
   }
-  $('#gr-books').replaceChildren(); $('#gr-summary').textContent = `${queue.length} completed books in queue · ${queue.filter(b => b.ready).length} saved and ready · ${skipped.length} skipped (hidden, recoverable below). ${result.excluded} confirmed/read-history entries excluded. Exporting does not clear the queue: confirm imported books in Export history. Skip books you never want on Goodreads.`;
+  $('#gr-books').replaceChildren(); grSummary();
   if (!queue.length) $('#gr-books').append(el('div', 'empty', 'All caught up. New completions will appear here.'));
   for (const book of queue) {
     const card = el('article', 'paper gr-book'), heading = el('div', 'gr-heading'), checkLabel = el('label', 'check'), check = el('input'); check.type = 'checkbox'; check.disabled = !book.ready; check.checked = grSelected.has(book.id); check.setAttribute('aria-label', 'Export ' + book.title);
@@ -104,7 +110,27 @@ async function loadGoodreads(automatic = false) {
     checkLabel.append(check, el('span', '', book.title)); heading.append(cover, checkLabel);
     const status = el('p', 'muted', (book.ready ? 'Ready to export. ' : book.provider_error ? 'Lookup could not run; export stays blocked. ' : 'Review required. ') + book.provenance + ': ' + (book.lookup_status || book.reason)); card.append(heading, el('p', 'muted', book.author), status);
     if (book.original_author !== book.author) card.append(el('p', 'muted', 'ABS author metadata: ' + book.original_author));
-    card.append(el('p', 'gr-state', book.import_state || 'never-attempted'));
+    const importState = el('p', 'gr-state', book.import_state || 'never-attempted'); card.append(importState);
+    if (book.import_state === 'exported-unconfirmed' && book.confirm_import_batch_id && !book.skipped) {
+      const imported = el('button', 'secondary', 'Confirm imported'); imported.type = 'button';
+      imported.setAttribute('aria-label', 'Confirm imported: ' + book.title);
+      const note = el('p', 'muted', 'After checking this book in Goodreads, confirm that it imported. This is your assertion; the app cannot verify it. Unsaved edits are not saved.');
+      card.append(imported, note);
+      const batchId = book.confirm_import_batch_id;
+      imported.addEventListener('click', () => action(imported, async () => {
+        await api('/api/goodreads/confirm-imported', {batch_id: batchId, book_id: book.id});
+        // Never rebuild the page: retain DOM identity, drafts, scroll and unrelated focus.
+        if (ticket !== grTicket) return;
+        grBooks = grBooks.filter(b => b.id !== book.id); grSelected.delete(book.id); grExcluded++;
+        const moveFocus = card.contains(document.activeElement);
+        card.remove();
+        if (!grBooks.some(b => !b.skipped)) $('#gr-books').append(el('div', 'empty', 'All caught up. New completions will appear here.'));
+        grHistoryUpdates.get(batchId)?.(book.id); resetImportPreview(); grCount(); grSummary();
+        message(`${book.title}: confirmed imported and removed from the queue.`);
+        // Never focus another confirmation action, or steal focus from elsewhere.
+        if (moveFocus) {$('#message').tabIndex = -1; $('#message').focus({preventScroll: true});}
+      }));
+    }
     if (book.retry_eligible) {
       const retry = el('button', 'secondary', 'Retry provider-blocked books (up to 25)'); retry.type = 'button';
       retry.addEventListener('click', () => matchEligibleBooks(true)); card.append(retry);
@@ -193,6 +219,13 @@ async function loadGoodreads(automatic = false) {
   for (const batch of result.batches) {
     const option = el('option', '', `${new Date(batch.created_at).toLocaleString()} · ${batch.count} books`); option.value = batch.id; $('#gr-batch').append(option);
     const row = el('div', 'batch-row'), text = el('span', '', `${new Date(batch.created_at).toLocaleString()} · ${batch.count} exported · ${batch.failed} failed · ${batch.imported} confirmed imported`), download = el('button', 'secondary', 'Download again');
+    const importedIds = new Set(), historyEntries = new Map();
+    grHistoryUpdates.set(batch.id, bookId => {
+      if (importedIds.has(bookId)) return;
+      importedIds.add(bookId); batch.imported++;
+      text.textContent = `${new Date(batch.created_at).toLocaleString()} · ${batch.count} exported · ${batch.failed} failed · ${batch.imported} confirmed imported`;
+      historyEntries.get(bookId)?.();
+    });
     download.addEventListener('click', () => action(download, async () => downloadCSV(await api('/api/goodreads/batch?id=' + encodeURIComponent(batch.id)))));
     const titles = el('details'), label = el('summary', '', 'View individual titles'), list = el('div');
     titles.append(label, list); titles.addEventListener('toggle', async () => {
@@ -200,7 +233,9 @@ async function loadGoodreads(automatic = false) {
       try {
         const data = await api('/api/goodreads/batch-items?id=' + encodeURIComponent(batch.id));
         for (const item of data.items) {
-          const entry = el('div', 'batch-title'); entry.append(el('span', '', `${item.title} — ${item.author} · ${item.isbn} · ${item.state === 'imported' ? 'confirmed imported' : item.state === 'exported' ? 'exported-unconfirmed' : item.state}`));
+          if (importedIds.has(item.id)) item.state = 'imported';
+          const entry = el('div', 'batch-title'), itemText = el('span', '', `${item.title} — ${item.author} · ${item.isbn} · ${item.state === 'imported' ? 'confirmed imported' : item.state === 'exported' ? 'exported-unconfirmed' : item.state}`); entry.append(itemText);
+          historyEntries.set(item.id, () => {entry.replaceChildren(itemText); itemText.textContent = `${item.title} — ${item.author} · ${item.isbn} · confirmed imported`;});
           if (item.state !== 'imported') {
             const back = el('button', 'secondary', 'Return to review'); back.type = 'button';
             back.title = 'Bring this one book back into the working queue for review';
