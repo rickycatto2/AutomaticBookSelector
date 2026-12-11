@@ -374,8 +374,10 @@ class Goodreads:
                 JOIN gr_exports e ON e.id=i.batch_id LEFT JOIN gr_export_completions c
                 ON c.batch_id=i.batch_id AND c.book_id=i.book_id ORDER BY e.rowid,i.rowid''')}
             legacy_dates = {}
-            for batch_id in {i['batch_id'] for i in latest_items.values()
-                             if i['state'] == 'exported' and not i['completion_snapshot']}:
+            legacy_batches = {i['batch_id'] for i in latest_items.values()
+                              if i['state'] == 'exported' and not i['completion_snapshot']}
+            legacy_batches.update(i['batch_id'] for i in exported if not i['completion_snapshot'])
+            for batch_id in legacy_batches:
                 batch = db.execute('SELECT csv FROM gr_exports WHERE id=?', (batch_id,)).fetchone()
                 items = db.execute('SELECT * FROM gr_export_items WHERE batch_id=? ORDER BY rowid',
                                    (batch_id,)).fetchall()
@@ -403,9 +405,13 @@ class Goodreads:
             episode, abs_date = completion_context(b)
             prior = [r for r in exported if r['book_id'] == b['id']]
             # All imported episodes matter, not only the newest batch's state.
-            if any(r['completion_snapshot'] == episode or
-                   (genuine_date(r['abs_completed_date'] or r['completed_date']) and abs_date
-                    and abs_date <= (r['abs_completed_date'] or r['completed_date']))
+            # Absent snapshots get only exact original-CSV/current-date proof;
+            # unlike recorded provenance, a legacy date never covers older dates.
+            if any((r['completion_snapshot'] and (r['completion_snapshot'] == episode or
+                    (genuine_date(r['abs_completed_date'] or r['completed_date']) and abs_date
+                     and abs_date <= (r['abs_completed_date'] or r['completed_date'])))) or
+                   (not r['completion_snapshot'] and genuine_date(abs_date)
+                    and legacy_dates.get(r['batch_id'], {}).get(b['id']) == abs_date)
                    for r in prior):
                 excluded += 1
                 continue

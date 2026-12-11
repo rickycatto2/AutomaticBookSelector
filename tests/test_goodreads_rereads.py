@@ -139,7 +139,7 @@ class RereadTests(unittest.TestCase):
         self.change_completion('2026-10-01T18:00:00+00:00')
         self.assertEqual(self.gr.review()['books'], [])
 
-    def test_legacy_import_without_provenance_requires_explicit_review(self):
+    def test_legacy_import_without_provenance_requires_explicit_review_for_new_episode(self):
         self.finish()
         self.save()
         batch = self.gr.export(['one'])
@@ -155,6 +155,8 @@ class RereadTests(unittest.TestCase):
             self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM gr_export_items')], original_items)
             self.assertEqual([tuple(r) for r in db.execute('SELECT * FROM gr_matches')], original_matches)
             self.assertEqual(db.execute('SELECT count(*) FROM gr_export_completions').fetchone()[0], 0)
+        self.assertEqual(self.gr.review()['books'], [])  # original CSV proves this episode
+        self.change_completion('2026-11-01T18:00:00Z')
         self.assertTrue(self.book()['reread_requires_confirmation'])
         self.assertFalse(self.book()['ready'])
         with self.assertRaises(AppError):
