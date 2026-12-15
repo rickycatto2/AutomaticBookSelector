@@ -234,6 +234,8 @@ def handler(store, port, access_policy=None, notifications=None, ai=None, covers
                         result = goodreads.return_to_review(payload)
                     elif self.path == '/api/goodreads/confirm-imported':
                         result = goodreads.confirm_imported(payload)
+                    elif self.path == '/api/goodreads/confirm-current-imported':
+                        result = goodreads.confirm_current_imported(payload)
                     elif self.path == '/api/bookramp/create':
                         result = telemetry.create(payload)
                     elif self.path == '/api/bookramp/revoke':

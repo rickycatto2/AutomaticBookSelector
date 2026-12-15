@@ -1,5 +1,51 @@
 # Manual-assisted Goodreads exports
 
+## Explicit current-queue user attestation (2026-12-15)
+
+Validation: **265 Python unittest tests passed in 338.308s** (no timeout), including
+the untouched migration suite; **87 focused Goodreads/HTTP tests passed in
+73.363s**. All three Node suites, five JS syntax checks, changed-file Python
+compilation, `pip check` and `git diff --check` passed. The full suite emitted two
+synthetic HTTPError cleanup ResourceWarnings, without failures. Fixtures model
+46 active reread candidates (45 imported latest rows plus one exported latest
+row), with a separate skipped entry. No live DB, ABS, Goodreads or provider
+access, operation, deployment or restart occurred. Coordinator review and any
+live application remain pending; unrelated migration files were not edited.
+
+For the user-approved one-time cleanup only, authenticated
+`POST /api/goodreads/confirm-current-imported` accepts
+`{"confirm_all_imported": true, "queue_snapshot": "<review confirmation_queue_snapshot>", "items": [{"book_id": "synthetic-id", "completion_snapshot": "<exact current 64-character snapshot>"}]}`.
+Use the **entire current non-skipped** review queue from `GET /api/goodreads`;
+the boolean must be strictly `true`, IDs unique, and snapshots exact. The server
+also requires the review's `confirmation_queue_snapshot` as `queue_snapshot`,
+binding latest export batches/states so even same-episode newer batches reject.
+Keep this original queue snapshot when retrying an already accepted batch. The server
+locks and transactionally rejects changed source/completion, skip changes,
+missing/extra entries, or latest export states other than `imported`/`exported`.
+This is a deliberate user assertion that these exact episodes are already imported,
+not inferred CSV proof, Goodreads verification, or an upload/network operation.
+
+`gr_episode_confirmations` durably records each ABS ID + completion snapshot,
+confirmation time, assertion batch ID, method and exact latest export batch ID.
+Only the exact attested source/completion episode is hidden; changed snapshots
+return under ordinary review rules. Once an export row is linked to an explicit
+attestation, its old date/provenance cannot independently hide a changed source
+snapshot; the explicit episode binding governs that row. Other CSV/history proof
+rules are unchanged. Skipped entries remain untouched. Existing
+imported rows, original CSV bytes, history, saved matches and old completion
+provenance are never rewritten. An active latest `exported` row becomes `imported`
+in that same transaction; no older or subsequently created export is substituted.
+The timestamp is the assertion time, never a claim about the original CSV date.
+
+Responses count confirmed episodes, newly created attestations and export items
+marked imported, with the assertion batch ID. Retrying the identical full batch is
+idempotent across restarts only while those same episodes, skip eligibility and
+latest export batches remain current and no additional active queue entries exist.
+Partial/mixed retries are rejected. There is no Undo or confirmation-deletion
+endpoint: removal requires an explicit future migration. Existing single-card and
+history flows are unchanged; no bulk UI is added. Code/tests require coordinator
+review before any live operation.
+
 Legacy imported-episode suppression validation (2026-12-11): **256 unittest tests passed in 266.778s**, including the untouched completion-migration suite; **68 focused Goodreads tests passed in 34.243s** on Python 3.14.7. All three Node UI suites, five JS syntax checks, Python compilation, `pip check` and `git diff --check` passed. The full suite emitted two synthetic HTTPError cleanup ResourceWarnings, with no failures. No browser-rendered/keyboard recheck was performed; the previously reported disconnected-browser limitation remains unverified here. No live DB, ABS, Goodreads or provider access, import, deployment or restart occurred. Only isolated synthetic fixtures were used; unrelated migration files remain untouched.
 
 ### Already-imported legacy episodes after the provenance upgrade

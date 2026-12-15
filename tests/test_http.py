@@ -101,6 +101,38 @@ class HTTPTests(unittest.TestCase):
     def test_invalid_json_rejected(self):
         self.assertEqual(self.request('/api/profile', [], {'X-Selector-Request': '1'})[0], 400)
 
+    def test_bulk_confirmation_requires_authentication_and_origin(self):
+        path = '/api/goodreads/confirm-current-imported'
+        payload = {'confirm_all_imported': True, 'items': []}
+        self.assertEqual(self.request(path, payload)[0], 403)
+        headers = {'X-Selector-Request': '1', 'Origin': 'https://attacker.example'}
+        self.assertEqual(self.request(path, payload, headers)[0], 403)
+        headers['Origin'] = f'http://127.0.0.1:{self.port}'
+        self.assertEqual(self.request(path, payload, headers)[0], 400)
+        policy = AccessPolicy(self.port, 'https://selector.example.com', 'https://reader.cloudflareaccess.com', 'audience', 'reader@example.com')
+        policy.verify = lambda token: token == 'valid-test-token'
+        self.server.RequestHandlerClass = handler(self.store, self.port, policy)
+        headers = {'Host': 'selector.example.com', 'Origin': 'https://selector.example.com', 'X-Selector-Request': '1'}
+        self.assertEqual(self.request(path, payload, headers)[0], 403)
+        headers['Cf-Access-Jwt-Assertion'] = 'valid-test-token'
+        self.assertEqual(self.request(path, payload, headers)[0], 400)
+        with self.store.db() as db:
+            db.execute("UPDATE books SET finished=1,finished_at='2026-10-01' WHERE id='one'")
+            db.execute("INSERT INTO gr_exports VALUES ('synthetic-auth-batch','','synthetic CSV')")
+            db.execute("""INSERT INTO gr_export_items(batch_id,book_id,title_key,title,author,isbn)
+                VALUES('synthetic-auth-batch','one','','Synthetic work','Synthetic author','')""")
+        status, _, body = self.request('/api/goodreads', headers=headers)
+        self.assertEqual(status, 200)
+        review = json.loads(body)
+        payload = {'confirm_all_imported': True, 'queue_snapshot': review['confirmation_queue_snapshot'],
+                   'items': [{'book_id': b['id'], 'completion_snapshot': b['completion_snapshot']}
+                             for b in review['books'] if not b['skipped']]}
+        status, _, body = self.request(path, payload, headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['created'], 1)
+        headers['Origin'] = 'https://attacker.example'
+        self.assertEqual(self.request(path, payload, headers)[0], 403)
+
     def test_provider_retry_requires_authentication_and_origin(self):
         path = '/api/goodreads/retry-provider'
         self.assertEqual(self.request(path, {})[0], 403)

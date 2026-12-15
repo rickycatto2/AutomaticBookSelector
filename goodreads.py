@@ -1,5 +1,6 @@
 """Reviewed public exports, independent of private recommendation feedback."""
 import csv
+import contextlib
 import datetime as dt
 import html
 import hashlib
@@ -328,6 +329,11 @@ class Goodreads:
                 batch_id TEXT NOT NULL,book_id TEXT NOT NULL,completed_date TEXT NOT NULL,
                 abs_completed_date TEXT NOT NULL,completion_snapshot TEXT NOT NULL,
                 PRIMARY KEY(batch_id,book_id))''')
+            db.execute('''CREATE TABLE IF NOT EXISTS gr_episode_confirmations (
+                book_id TEXT NOT NULL,completion_snapshot TEXT NOT NULL,
+                confirmed_at TEXT NOT NULL,batch_id TEXT NOT NULL,method TEXT NOT NULL,
+                export_batch_id TEXT NOT NULL,queue_snapshot TEXT NOT NULL,
+                PRIMARY KEY(book_id,completion_snapshot))''')
 
     def migrate_legacy_catalog_attempts(self):
         """Add transport evidence only for the old request-exception marker.
@@ -355,9 +361,14 @@ class Goodreads:
                 upgraded += 1
         return upgraded
 
-    def review(self):
-        self.migrate_legacy_catalog_attempts()
-        with self.store.db() as db:
+    def review(self, *, _db=None, _replay_batch=None):
+        if _db is None:
+            self.migrate_legacy_catalog_attempts()
+        with contextlib.nullcontext(_db) if _db is not None else self.store.db() as db:
+            attestations = {(r['book_id'], r['completion_snapshot']): r['batch_id']
+                            for r in db.execute('SELECT * FROM gr_episode_confirmations')}
+            attested_exports = {(r['book_id'], r['export_batch_id'])
+                                for r in db.execute('SELECT * FROM gr_episode_confirmations')}
             history = [dict(r) for r in db.execute('SELECT * FROM history')]
             reads = [h for h in history if h['shelf'] == 'read' or h['date_read'] or h['read_count']]
             seeds = {work_identity(h): h for h in history}
@@ -403,16 +414,20 @@ class Goodreads:
                 identifiers.add(canonical_identifier(match['isbn']))
             keys = {key, work_identity(match)} if match else {key}
             episode, abs_date = completion_context(b)
+            attested_batch = attestations.get((b['id'], episode))
+            if attested_batch and attested_batch != _replay_batch:
+                excluded += 1
+                continue
             prior = [r for r in exported if r['book_id'] == b['id']]
             # All imported episodes matter, not only the newest batch's state.
             # Absent snapshots get only exact original-CSV/current-date proof;
             # unlike recorded provenance, a legacy date never covers older dates.
-            if any((r['completion_snapshot'] and (r['completion_snapshot'] == episode or
+            if not attested_batch and any((r['completion_snapshot'] and (r['completion_snapshot'] == episode or
                     (genuine_date(r['abs_completed_date'] or r['completed_date']) and abs_date
                      and abs_date <= (r['abs_completed_date'] or r['completed_date'])))) or
                    (not r['completion_snapshot'] and genuine_date(abs_date)
                     and legacy_dates.get(r['batch_id'], {}).get(b['id']) == abs_date)
-                   for r in prior):
+                   for r in prior if (r['book_id'], r['batch_id']) not in attested_exports):
                 excluded += 1
                 continue
             related = [h for h in reads if work_identity(h) in keys or canonical_identifier(h['isbn']) in identifiers]
@@ -515,7 +530,13 @@ class Goodreads:
                 saved['provenance'] = 'User-reviewed ASIN (Goodreads acceptance unverified)'
                 saved['reason'] += ' Identifier is an ASIN, not a catalog ISBN.'
             books.append(saved)
-        return {'books': books, 'excluded': excluded, 'batches': batches, 'match_job': self.match_job()}
+        queue_binding = sorted((b['id'], b['completion_snapshot'],
+                                latest_items.get(b['id'], {}).get('batch_id', ''),
+                                latest_items.get(b['id'], {}).get('state', ''))
+                               for b in books if not b['skipped'])
+        queue_snapshot = hashlib.sha256(json.dumps(queue_binding).encode()).hexdigest()
+        return {'books': books, 'excluded': excluded, 'batches': batches,
+                'confirmation_queue_snapshot': queue_snapshot, 'match_job': self.match_job()}
 
     def match_job(self, job_id=None):
         with self.store.db() as db:
@@ -856,6 +877,68 @@ class Goodreads:
                        (latest['batch_id'], item['book_id']))
             db.execute('UPDATE gr_matches SET confirmed=0 WHERE book_id=?', (item['book_id'],))
         return {'returned': True}
+
+    def confirm_current_imported(self, p):
+        """Durable user assertion, not CSV evidence or a Goodreads operation."""
+        refresh = 'Current queue changed or is ineligible. Refresh Goodreads review and confirm the exact active episodes.'
+        if not isinstance(p, dict) or p.get('confirm_all_imported') is not True:
+            raise AppError('confirm_all_imported must be the boolean true.')
+        if (not isinstance(p.get('queue_snapshot'), str)
+                or not re.fullmatch(r'[0-9a-f]{64}', p['queue_snapshot'])):
+            raise AppError('Provide the exact confirmation_queue_snapshot from current review.')
+        items = p.get('items')
+        if not isinstance(items, list) or not items:
+            raise AppError('Provide the exact non-empty current episode list.')
+        requested = {}
+        for item in items:
+            if (not isinstance(item, dict) or set(item) != {'book_id', 'completion_snapshot'}
+                    or not isinstance(item['book_id'], str) or not item['book_id']
+                    or not isinstance(item['completion_snapshot'], str)
+                    or not re.fullmatch(r'[0-9a-f]{64}', item['completion_snapshot'])
+                    or item['book_id'] in requested):
+                raise AppError('Provide unique book IDs and exact completion snapshots.')
+            requested[item['book_id']] = item['completion_snapshot']
+        with self.store.lock, self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            recorded = [dict(r) for r in db.execute('SELECT * FROM gr_episode_confirmations')
+                        if requested.get(r['book_id']) == r['completion_snapshot']]
+            replay_batch = recorded[0]['batch_id'] if recorded else None
+            if recorded:
+                batch_items = {r['book_id']: r['completion_snapshot'] for r in db.execute(
+                    'SELECT * FROM gr_episode_confirmations WHERE batch_id=?', (replay_batch,))}
+                if (batch_items != requested or len(recorded) != len(requested)
+                        or any(r['queue_snapshot'] != p['queue_snapshot'] for r in recorded)):
+                    raise AppError(refresh)
+            review = self.review(_db=db, _replay_batch=replay_batch)
+            current = {b['id']: b['completion_snapshot'] for b in review['books'] if not b['skipped']}
+            if (current != requested or (not recorded and
+                    review['confirmation_queue_snapshot'] != p['queue_snapshot'])):
+                raise AppError(refresh)
+            latest = {r['book_id']: dict(r) for r in db.execute('''SELECT i.* FROM gr_export_items i
+                JOIN gr_exports e ON e.id=i.batch_id ORDER BY e.rowid,i.rowid''')}
+            prior_batches = {r['book_id']: r['export_batch_id'] for r in recorded}
+            for book_id in requested:
+                item = latest.get(book_id)
+                if (not item or item['state'] not in ('imported', 'exported')
+                        or (recorded and (item['batch_id'] != prior_batches[book_id]
+                                         or item['state'] != 'imported'))):
+                    raise AppError(refresh)
+            if recorded:
+                return {'batch_id': replay_batch, 'confirmed': len(requested),
+                        'created': 0, 'export_items_marked_imported': 0, 'already_confirmed': True}
+            batch_id, timestamp, updated = uuid.uuid4().hex, now(), 0
+            for book_id, snapshot in requested.items():
+                item = latest[book_id]
+                db.execute('''INSERT INTO gr_episode_confirmations
+                    (book_id,completion_snapshot,confirmed_at,batch_id,method,export_batch_id,queue_snapshot)
+                    VALUES(?,?,?,?,?,?,?)''', (book_id, snapshot, timestamp, batch_id,
+                    'explicit-user-current-queue', item['batch_id'], p['queue_snapshot']))
+                if item['state'] == 'exported':
+                    db.execute("UPDATE gr_export_items SET state='imported',failure='' WHERE batch_id=? AND book_id=?",
+                               (item['batch_id'], book_id))
+                    updated += 1
+            return {'batch_id': batch_id, 'confirmed': len(requested), 'created': len(requested),
+                    'export_items_marked_imported': updated, 'already_confirmed': False}
 
     def confirm_imported(self, p):
         """Explicit per-title confirmation on the latest batch, without parsing prose."""

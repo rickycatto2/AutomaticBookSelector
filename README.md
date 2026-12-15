@@ -24,6 +24,18 @@ Use `docker compose down` to stop; persistent data remains. `docker compose down
 
 ## What this version does
 
+For a user-approved one-time Goodreads queue cleanup, the authenticated
+`POST /api/goodreads/confirm-current-imported` records an **explicit user assertion**
+that every currently active review episode is already imported. It requires
+`confirm_all_imported: true` and an exact unique `items` list of
+`{book_id, completion_snapshot}` from the current non-skipped review queue.
+Also pass `queue_snapshot` from review's `confirmation_queue_snapshot` to bind
+the exact latest export batches/states; a new batch invalidates the preview.
+Stale/incomplete/extra episodes or ineligible latest export states reject the whole
+request. Skipped entries are untouched. Durable confirmations hide only those exact
+source/completion snapshots; a changed episode returns to review. This neither
+verifies Goodreads nor uploads anything. See [GOODREADS-EXPORT.md](GOODREADS-EXPORT.md).
+
 - Imports the newest CSV once at startup if no Goodreads seed exists. A file hash prevents duplicate imports. An explicit import in the web UI can refresh seed entries later without changing ABS progress or local feedback.
 - Saves all Goodreads shelves, ratings, review text, read counts and read dates. `to-read` and other unread shelves are not treated as completed.
 - Reads all accessible book libraries (or just `ABS_LIBRARY_IDS`) with pagination. Requires audio files and excludes missing or invalid items. Keeps exact ABS item IDs for playlist additions.
